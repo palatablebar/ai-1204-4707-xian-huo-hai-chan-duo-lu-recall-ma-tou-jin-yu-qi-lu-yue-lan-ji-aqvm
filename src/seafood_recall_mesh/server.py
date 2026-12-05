@@ -18,9 +18,10 @@ ROUTE_SPEC = (
     {"method": "GET", "path": "/routes", "summary": "列出全部已注册 HTTP 路由"},
     {"method": "GET", "path": "/api/state/version", "summary": "查询策略与库存版本摘要"},
     {"method": "GET", "path": "/api/moratorium/overlaps", "summary": "检测活跃禁渔通告生效窗重叠冲突"},
-    {"method": "GET", "path": "/api/audits", "summary": "列出最近履约审计单摘要"},
-    {"method": "GET", "path": "/api/audit/{receipt_id}", "summary": "按单号查询并核验履约审计单"},
-    {"method": "POST", "path": "/api/recall", "summary": "执行鲜活海产多路召回与禁渔活鲜履约过滤"},
+    {"method": "GET", "path": "/api/audits", "summary": "列出最近履约审计单摘要（含冷链折损条数）"},
+    {"method": "GET", "path": "/api/audit/{receipt_id}", "summary": "按单号查询并核验履约审计单（含余量裁决与冷链折损）"},
+    {"method": "GET", "path": "/api/cold-chain/losses", "summary": "按审计单号/货批号回读冷链折损记录"},
+    {"method": "POST", "path": "/api/recall", "summary": "执行鲜活海产多路召回与禁渔活鲜履约过滤（三余量裁决排位）"},
     {"method": "POST", "path": "/api/moratorium/orders", "summary": "发布或升级禁渔通告并失效陈旧缓存"},
     {"method": "POST", "path": "/api/tanks/stock", "summary": "更新码头活水充氧池库存与溶氧状态"},
 )
@@ -80,10 +81,29 @@ def dispatch_request(
                         "query_id": r["query_id"],
                         "status_code": r["status_code"],
                         "cache_status": r["cache_status"],
+                        "released_lot_ids": list(r.get("released_lot_ids", [])),
+                        "cold_chain_loss_count": len(r.get("cold_chain_losses", [])),
                         "verified": service.verify_receipt(r),
                     }
                     for r in receipts
                 ],
+            }
+
+        if verb == "GET" and path == "/api/cold-chain/losses":
+            receipt_id = query_params.get("receipt_id", [None])[0]
+            lot_id = query_params.get("lot_id", [None])[0]
+            limit_raw = query_params.get("limit", ["100"])[0]
+            limit = max(1, min(500, int(limit_raw)))
+            records = service.list_cold_chain_loss_records(
+                receipt_id=receipt_id,
+                lot_id=lot_id,
+                limit=limit,
+            )
+            return HTTPStatus.OK.value, {
+                "count": len(records),
+                "receipt_id": receipt_id,
+                "lot_id": lot_id,
+                "loss_records": records,
             }
 
         if verb == "GET" and path.startswith("/api/audit/"):

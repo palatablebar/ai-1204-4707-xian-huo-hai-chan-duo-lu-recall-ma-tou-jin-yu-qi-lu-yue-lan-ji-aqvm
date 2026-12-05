@@ -11,6 +11,7 @@ from seafood_recall_mesh.catch_query.contracts import NormalizedCatchQuery
 from seafood_recall_mesh.debiased_fusion.contracts import RerankResult
 from seafood_recall_mesh.dual_retriever.contracts import DualRecallBundle
 from seafood_recall_mesh.harbor_evidence.contracts import (
+    ColdChainLossRecord,
     DropAttribution,
     FunnelHopStat,
     HarborAuditReceipt,
@@ -164,11 +165,42 @@ class HarborAuditor:
             overlap_count = 0
 
         released = tuple(c.lot_id for c in rerank.ranked)
+        rank_by_lot = {c.lot_id: c.final_rank for c in rerank.ranked}
         id_seed = (
             f"{query.query_id}|{query.as_of_ts}|{rerank.policy_digest}|"
             f"{rerank.stock_digest}|{rerank.cache_status}|{','.join(released)}"
         )
         receipt_id = f"AUD-{hashlib.sha256(id_seed.encode('utf-8')).hexdigest()[:12].upper()}"
+
+        # M8：把重排阶段的冷链折损预测落为带单号的审计记录，与榜单同批货批一一对应。
+        cold_loss_records: list[ColdChainLossRecord] = []
+        for projection in rerank.cold_chain_losses:
+            loss_seed = f"{receipt_id}|{projection.lot_id}"
+            loss_record_id = (
+                f"CCL-{hashlib.sha256(loss_seed.encode('utf-8')).hexdigest()[:12].upper()}"
+            )
+            cold_loss_records.append(
+                ColdChainLossRecord(
+                    loss_record_id=loss_record_id,
+                    receipt_id=receipt_id,
+                    query_id=query.query_id,
+                    lot_id=projection.lot_id,
+                    final_rank=rank_by_lot.get(projection.lot_id, 0),
+                    record_kind=projection.record_kind,
+                    planned_kg=projection.planned_kg,
+                    available_kg=projection.available_kg,
+                    pit_transit_loss_rate=projection.pit_transit_loss_rate,
+                    margin_risk_multiplier=projection.margin_risk_multiplier,
+                    projected_loss_rate=projection.projected_loss_rate,
+                    estimated_loss_kg=projection.estimated_loss_kg,
+                    margin_score=projection.margin_score,
+                    risk_level=projection.risk_level,
+                    tolerance_margin_hours=projection.tolerance_margin_hours,
+                    oxygen_margin_mg_l=projection.oxygen_margin_mg_l,
+                    radius_margin_km=projection.radius_margin_km,
+                )
+            )
+        cold_loss_dicts = [record.to_dict() for record in cold_loss_records]
 
         body = {
             "receipt_id": receipt_id,
@@ -185,6 +217,8 @@ class HarborAuditor:
             "overlap_conflict_count": overlap_count,
             "released_lot_ids": list(released),
             "warnings": list(rerank.warnings),
+            "cold_chain_losses": cold_loss_dicts,
+            "margin_adjudication": dict(rerank.margin_adjudication),
         }
         checksum = compute_receipt_checksum(body)
         return HarborAuditReceipt(
@@ -203,4 +237,6 @@ class HarborAuditor:
             released_lot_ids=released,
             checksum_sha256=checksum,
             warnings=rerank.warnings,
+            cold_chain_losses=tuple(cold_loss_records),
+            margin_adjudication=dict(rerank.margin_adjudication),
         )

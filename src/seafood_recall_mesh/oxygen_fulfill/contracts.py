@@ -67,6 +67,15 @@ class LotFulfillmentVerdict:
     distance_km: float
     estimated_transit_hours: float
     pit_features: PitLotFeatures
+    # M8 余量裁决输入：相对三条准入红线的物理余量与构成原始量
+    endurance_hours: float = 0.0
+    min_oxygen_mg_l: float = 0.0
+    max_delivery_km: float = 0.0
+    effective_radius_km: float = 0.0
+    required_order_kg: float = 0.0
+    tolerance_margin_hours: float = 0.0
+    oxygen_margin_mg_l: float = 0.0
+    radius_margin_km: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +88,14 @@ class LotFulfillmentVerdict:
             "tank_status": self.tank_status,
             "distance_km": round(self.distance_km, 2),
             "estimated_transit_hours": round(self.estimated_transit_hours, 2),
+            "endurance_hours": round(self.endurance_hours, 2),
+            "min_oxygen_mg_l": round(self.min_oxygen_mg_l, 3),
+            "max_delivery_km": round(self.max_delivery_km, 2),
+            "effective_radius_km": round(self.effective_radius_km, 2),
+            "required_order_kg": round(self.required_order_kg, 3),
+            "tolerance_margin_hours": round(self.tolerance_margin_hours, 3),
+            "oxygen_margin_mg_l": round(self.oxygen_margin_mg_l, 3),
+            "radius_margin_km": round(self.radius_margin_km, 2),
             "pit_features": self.pit_features.to_dict(),
         }
 

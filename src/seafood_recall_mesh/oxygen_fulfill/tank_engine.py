@@ -148,6 +148,12 @@ class OxygenTankEngine:
         if est_hours > lot.endurance_hours:
             reasons.append("ENDURANCE_EXCEEDED")
 
+        # M8 余量特征：硬门禁之外，把三类红线余量显式交给精排裁决（边界相等余量为 0）。
+        required_kg = max(lot.min_order_kg, query.min_order_kg)
+        tolerance_margin_hours = lot.endurance_hours - est_hours
+        oxygen_margin_mg_l = oxy - lot.min_oxygen_mg_l
+        radius_margin_km = effective_radius - dist_km
+
         if not reasons:
             reasons.append("FULFILLABLE_OK")
 
@@ -162,4 +168,12 @@ class OxygenTankEngine:
             distance_km=dist_km,
             estimated_transit_hours=est_hours,
             pit_features=pit_features,
+            endurance_hours=lot.endurance_hours,
+            min_oxygen_mg_l=lot.min_oxygen_mg_l,
+            max_delivery_km=lot.max_delivery_km,
+            effective_radius_km=effective_radius,
+            required_order_kg=required_kg,
+            tolerance_margin_hours=tolerance_margin_hours,
+            oxygen_margin_mg_l=oxygen_margin_mg_l,
+            radius_margin_km=radius_margin_km,
         )

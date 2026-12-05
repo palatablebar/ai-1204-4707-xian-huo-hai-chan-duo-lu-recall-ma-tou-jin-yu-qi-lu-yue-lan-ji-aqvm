@@ -48,6 +48,18 @@
     "survival_weight": 0.20,
     "rerank_temperature": 0.55
   },
+  "margin_adjudication": {
+    "duration_ref_hours": 4.0,
+    "oxygen_ref_mg_l": 1.0,
+    "radius_ref_km": 120.0,
+    "duration_weight": 0.34,
+    "oxygen_weight": 0.36,
+    "radius_weight": 0.30,
+    "bottleneck_blend": 0.35,
+    "score_floor": 0.35,
+    "loss_margin_penalty": 0.25,
+    "loss_rate_clip": 0.95
+  },
   "species_aliases": {
     "大黄花": "大黄鱼",
     "黄瓜鱼": "大黄鱼",

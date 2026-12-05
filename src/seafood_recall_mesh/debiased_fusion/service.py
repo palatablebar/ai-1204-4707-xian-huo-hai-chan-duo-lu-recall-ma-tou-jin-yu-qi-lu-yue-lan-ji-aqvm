@@ -13,6 +13,7 @@ from seafood_recall_mesh.debiased_fusion.reranker import (
     evaluate_ranking_metrics,
     examination_propensity,
 )
+from seafood_recall_mesh.margin_adjudication.adjudicator import MarginAdjudicator
 from seafood_recall_mesh.moratorium_fence.contracts import FenceBatchReport
 from seafood_recall_mesh.oxygen_fulfill.contracts import (
     FulfillmentBatchReport,
@@ -33,7 +34,18 @@ class DebiasedFusionService:
     ) -> None:
         self._store = store
         cfg = (policy_config or {}).get("ips", {})
-        self._reranker = IpsDebiasedReranker(calibrator_service=calibrator_service, cfg=cfg)
+        margin_cfg = (policy_config or {}).get("margin_adjudication", {})
+        self._margin_adjudicator = MarginAdjudicator(margin_cfg)
+        self._reranker = IpsDebiasedReranker(
+            calibrator_service=calibrator_service,
+            cfg=cfg,
+            margin_adjudicator=self._margin_adjudicator,
+        )
+
+    @property
+    def margin_adjudicator(self) -> MarginAdjudicator:
+        """暴露 M8 余量裁决引擎，供审计编排与诊断复用同一套确定性参数。"""
+        return self._margin_adjudicator
 
     def lookup_cache(self, query: NormalizedCatchQuery) -> tuple[RerankResult | None, str]:
         """按查询指纹、履约时刻及最新策略/库存摘要检查缓存，版本漂移时自动失效。"""

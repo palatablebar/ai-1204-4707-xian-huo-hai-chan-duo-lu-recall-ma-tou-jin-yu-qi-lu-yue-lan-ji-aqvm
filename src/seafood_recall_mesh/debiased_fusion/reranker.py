@@ -11,6 +11,16 @@ from seafood_recall_mesh.debiased_fusion.contracts import (
     OfflineMetricsReport,
     RerankResult,
 )
+from seafood_recall_mesh.margin_adjudication.adjudicator import (
+    MARGIN_ADJUDICATOR_VERSION,
+    MarginAdjudicator,
+)
+from seafood_recall_mesh.margin_adjudication.contracts import (
+    ColdChainLossProjection,
+    MarginDimensions,
+    RISK_CRITICAL,
+    RISK_TIGHT,
+)
 from seafood_recall_mesh.moratorium_fence.contracts import FenceBatchReport
 from seafood_recall_mesh.oxygen_fulfill.contracts import (
     FulfillmentBatchReport,
@@ -119,12 +129,13 @@ def evaluate_ranking_metrics(
 
 
 class IpsDebiasedReranker:
-    """融合校准召回分、IPS 去偏点击率与 PIT 成活率的重排引擎。"""
+    """融合校准召回分、IPS 去偏点击率、PIT 成活率与三余量裁决的重排引擎。"""
 
     def __init__(
         self,
         calibrator_service: ScoreCalibratorService,
         cfg: dict[str, Any] | None = None,
+        margin_adjudicator: MarginAdjudicator | None = None,
     ) -> None:
         conf = cfg or {}
         self._calibrator = calibrator_service
@@ -139,6 +150,10 @@ class IpsDebiasedReranker:
             self.ips_weight /= w_total
             self.survival_weight /= w_total
         self.rerank_temperature: float = max(1e-6, float(conf.get("rerank_temperature", 0.55)))
+        # M8：三余量裁决器始终启用，无请求级人工开关；策略权重来自 harbor_policy.json。
+        self.margin_adjudicator = margin_adjudicator or MarginAdjudicator(
+            conf.get("margin_adjudication") if isinstance(conf.get("margin_adjudication"), dict) else None
+        )
 
     def rerank(
         self,
@@ -202,6 +217,7 @@ class IpsDebiasedReranker:
 
         cal_by_lot = {c.lot_id: c for c in calibration.candidates}
         fulfill_by_lot = fulfillment.verdict_by_lot()
+        adjudicator = self.margin_adjudicator
         drafts: list[dict[str, Any]] = []
 
         for lot_id in fulfillment.passed_lot_ids:
@@ -214,11 +230,28 @@ class IpsDebiasedReranker:
                 decay_eta=self.decay_eta,
                 min_propensity_clip=self.min_propensity_clip,
             )
-            final_score = (
+            # 精排基础 merit 分：校准融合召回分 + IPS 去偏 CTR + PIT 成活率（与 M6 旧公式一致）
+            merit_score = (
                 self.fusion_weight * cal.fused_score
                 + self.ips_weight * ips_ctr
                 + self.survival_weight * fv.pit_features.pit_survival_rate
             )
+
+            # M8：把 M5 已算好的三类红线余量交给裁决器，得到有界修正后的裁决分
+            dimensions = MarginDimensions(
+                tolerance_margin_hours=float(
+                    getattr(fv, "tolerance_margin_hours", 0.0)
+                ),
+                oxygen_margin_mg_l=float(getattr(fv, "oxygen_margin_mg_l", 0.0)),
+                radius_margin_km=float(getattr(fv, "radius_margin_km", 0.0)),
+                estimated_transit_hours=fv.estimated_transit_hours,
+                endurance_hours=float(getattr(fv, "endurance_hours", 0.0)),
+                oxygen_mg_l=fv.oxygen_mg_l,
+                min_oxygen_mg_l=float(getattr(fv, "min_oxygen_mg_l", 0.0)),
+                distance_km=fv.distance_km,
+                effective_radius_km=float(getattr(fv, "effective_radius_km", 0.0)),
+            )
+            profile = adjudicator.build_profile(lot_id, merit_score, dimensions)
             drafts.append(
                 {
                     "lot_id": lot_id,
@@ -227,18 +260,59 @@ class IpsDebiasedReranker:
                     "ips_debiased_ctr": ips_ctr,
                     "avg_propensity": avg_prop,
                     "pit_survival_rate": fv.pit_features.pit_survival_rate,
-                    "final_score": final_score,
+                    "merit_score": merit_score,
+                    "final_score": profile.adjudication_score,
+                    "profile": profile,
+                    "verdict": fv,
                     "distance_km": fv.distance_km,
                     "available_kg": fv.available_kg,
                 }
             )
 
-        drafts.sort(key=lambda d: (-d["final_score"], -d["ips_debiased_ctr"], d["lot_id"]))
+        # 旧精排序（仅按 merit 分）用于审计对照，证明余量裁决是否改判
+        legacy_sorted = sorted(
+            drafts,
+            key=lambda d: (-d["merit_score"], -d["ips_debiased_ctr"], d["lot_id"]),
+        )
+        legacy_order = [d["lot_id"] for d in legacy_sorted[: query.top_k]]
+
+        # 新榜：按三余量裁决分排序，余量只做有界修正，同分再回退 merit/IPS/lot_id
+        drafts.sort(
+            key=lambda d: (
+                -d["final_score"],
+                -d["merit_score"],
+                -d["ips_debiased_ctr"],
+                d["lot_id"],
+            )
+        )
         top_drafts = drafts[: query.top_k]
+        adj_order = [d["lot_id"] for d in top_drafts]
         probs = self._calibrator.softmax(
             [d["final_score"] for d in top_drafts],
             temperature=self.rerank_temperature,
         )
+
+        risk_counts: dict[str, int] = {}
+        loss_projections: list[ColdChainLossProjection] = []
+        for d in top_drafts:
+            profile = d["profile"]
+            risk_counts[profile.risk_level] = risk_counts.get(profile.risk_level, 0) + 1
+            if profile.risk_level in (RISK_TIGHT, RISK_CRITICAL):
+                warnings.append(
+                    f"MARGIN_RISK_{profile.risk_level}:{d['lot_id']}:"
+                    f"margin_score={profile.margin_score:.3f}"
+                )
+            fv = d["verdict"]
+            planned_kg = float(getattr(fv, "required_order_kg", 0.0) or query.min_order_kg)
+            loss_projections.append(
+                adjudicator.project_cold_chain_loss(
+                    lot_id=d["lot_id"],
+                    planned_kg=planned_kg,
+                    available_kg=d["available_kg"],
+                    pit_transit_loss_rate=fv.pit_features.pit_avg_transit_loss,
+                    profile=profile,
+                )
+            )
 
         ranked = tuple(
             DebiasedCandidate(
@@ -253,6 +327,17 @@ class IpsDebiasedReranker:
                 final_prob=prob,
                 distance_km=d["distance_km"],
                 available_kg=d["available_kg"],
+                merit_score=d["merit_score"],
+                tolerance_margin_hours=d["profile"].dimensions.tolerance_margin_hours,
+                oxygen_margin_mg_l=d["profile"].dimensions.oxygen_margin_mg_l,
+                radius_margin_km=d["profile"].dimensions.radius_margin_km,
+                tolerance_component=d["profile"].tolerance_component,
+                oxygen_component=d["profile"].oxygen_component,
+                radius_component=d["profile"].radius_component,
+                margin_score=d["profile"].margin_score,
+                margin_safety_factor=d["profile"].safety_factor,
+                margin_risk_level=d["profile"].risk_level,
+                adjudication_reason=d["profile"].adjudication_reason,
             )
             for idx, (d, prob) in enumerate(zip(top_drafts, probs))
         )
@@ -261,12 +346,35 @@ class IpsDebiasedReranker:
             relevant_lot_ids,
             k=query.top_k,
         )
+        margin_summary = {
+            "adjudicator_version": MARGIN_ADJUDICATOR_VERSION,
+            "config_fingerprint": adjudicator.config_fingerprint,
+            "weights": {
+                "tolerance_duration": round(adjudicator.duration_weight, 6),
+                "dissolved_oxygen": round(adjudicator.oxygen_weight, 6),
+                "delivery_radius": round(adjudicator.radius_weight, 6),
+            },
+            "reference_scales": {
+                "duration_ref_hours": adjudicator.duration_ref_hours,
+                "oxygen_ref_mg_l": adjudicator.oxygen_ref_mg_l,
+                "radius_ref_km": adjudicator.radius_ref_km,
+            },
+            "score_floor": adjudicator.score_floor,
+            "risk_counts": dict(sorted(risk_counts.items())),
+            "legacy_merit_order_lot_ids": legacy_order,
+            "margin_adjudicated_order_lot_ids": adj_order,
+            "order_changed": legacy_order != adj_order,
+        }
         status_code = "DEGRADED_PARTIAL" if query.ts_fallback_applied else "OK"
-        msg = (
-            "已采用默认履约时刻完成去偏重排"
-            if query.ts_fallback_applied
-            else f"已完成 IPS 位置去偏重排并放行 {len(ranked)} 批活鲜"
-        )
+        if query.ts_fallback_applied:
+            msg = "已采用默认履约时刻完成去偏重排并经三余量裁决"
+        elif margin_summary["order_changed"]:
+            msg = (
+                f"已完成 IPS 去偏重排，并按耐受时长/溶氧/配送半径余量改判 "
+                f"{len(ranked)} 批活鲜（余量裁决调整了排位）"
+            )
+        else:
+            msg = f"已完成 IPS 去偏重排与三余量裁决并放行 {len(ranked)} 批活鲜"
         return RerankResult(
             query_id=query.query_id,
             as_of_ts=query.as_of_ts,
@@ -278,4 +386,6 @@ class IpsDebiasedReranker:
             metrics=metrics,
             status_message=msg,
             warnings=tuple(warnings),
+            margin_adjudication=margin_summary,
+            cold_chain_losses=tuple(loss_projections),
         )

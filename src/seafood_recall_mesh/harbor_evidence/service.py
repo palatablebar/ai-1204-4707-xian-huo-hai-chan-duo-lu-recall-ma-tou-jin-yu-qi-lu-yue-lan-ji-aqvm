@@ -102,6 +102,7 @@ class HarborEvidenceService:
                 rerank=cached_result,
             )
             self.store.save_audit_receipt(receipt.to_dict())
+            self._persist_cold_chain_losses(receipt)
             return MeshExecutionEnvelope(
                 query=norm_query.to_dict(),
                 recall_summary={"served_from_cache": True},
@@ -140,6 +141,7 @@ class HarborEvidenceService:
             rerank=rerank_result,
         )
         self.store.save_audit_receipt(receipt.to_dict())
+        self._persist_cold_chain_losses(receipt)
         return MeshExecutionEnvelope(
             query=norm_query.to_dict(),
             recall_summary=recall_bundle.to_dict(),
@@ -150,11 +152,33 @@ class HarborEvidenceService:
             audit_receipt=receipt,
         )
 
+    def _persist_cold_chain_losses(self, receipt: HarborAuditReceipt) -> int:
+        """把审计单内的冷链折损记录同步写入独立可回读表（审计单 JSON 仍是主回读入口）。"""
+        records = []
+        for loss in receipt.cold_chain_losses:
+            payload = loss.to_dict()
+            payload["as_of_ts"] = receipt.as_of_ts
+            records.append(payload)
+        return self.store.save_cold_chain_loss_records(records)
+
     def get_receipt(self, receipt_id: str) -> dict[str, Any] | None:
         return self.store.get_audit_receipt(receipt_id)
 
     def list_receipts(self, limit: int = 20) -> list[dict[str, Any]]:
         return self.store.list_audit_receipts(limit=limit)
+
+    def list_cold_chain_loss_records(
+        self,
+        receipt_id: str | None = None,
+        lot_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """从持久化折损表按审计单号/货批号回读冷链折损记录。"""
+        return self.store.list_cold_chain_loss_records(
+            receipt_id=receipt_id,
+            lot_id=lot_id,
+            limit=limit,
+        )
 
     def verify_receipt(self, receipt: HarborAuditReceipt | dict[str, Any]) -> bool:
         data = receipt.to_dict() if isinstance(receipt, HarborAuditReceipt) else receipt

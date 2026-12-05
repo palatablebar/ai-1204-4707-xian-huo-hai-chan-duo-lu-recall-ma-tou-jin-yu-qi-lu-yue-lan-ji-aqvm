@@ -2,7 +2,7 @@
 
 # 鲜活海产多路召回与码头禁渔期履约拦截引擎 (`seafood_recall_mesh`)
 
-纯 Python 3.11 标准库实现的鲜活海产搜索召回与码头履约合规引擎，围绕「鲜活海产买家检索流 → 校准融合候选池与禁渔活鲜履约过滤单」构建 7 个物理隔离的业务子包与 SQLite WAL 版本化状态存储。
+纯 Python 3.11 标准库实现的鲜活海产搜索召回与码头履约合规引擎，围绕「鲜活海产买家检索流 → 校准融合候选池与禁渔活鲜履约过滤单 → 三余量裁决排位与冷链折损审计」构建 8 个业务子包（`margin_ranking` 为 M8 别名包）与 SQLite WAL 版本化状态存储。
 
 ## 核心能力
 
@@ -13,6 +13,7 @@
 5. **码头活水充氧池履约与防穿越特征 (`oxygen_fulfill`)**：实时校验活水池溶氧量、可用活鲜重量、冷链配送半径，并按请求时刻严格执行 Point-in-Time 历史成活率与曝光特征回溯。
 6. **位置倾向去偏重排与版本缓存失效 (`debiased_fusion`)**：引入截断逆倾向加权（IPS）缓解首屏曝光位置偏差，对全拦截/零命中返回显式安全状态码，并在禁渔令或库存版本变更后自动失效陈旧召回缓存。
 7. **多跳漏斗归因与履约审计单 (`harbor_evidence`)**：追踪各环节候选折损原因码，生成带 SHA-256 校验摘要的可复核审计单并持久化至 SQLite WAL。
+8. **三余量裁决排位与冷链折损审计 (`margin_adjudication`)**：精排不再只看准入线——对通过硬门禁的货批按**耐受时长余量**（`endurance_hours - 预估运输时长`）、**溶氧余量**（`实时溶氧 - 品种溶氧下限`）与**配送半径余量**（`有效半径 - 实际距离`）做单调归一化与瓶颈安全分，以有界系数修正 IPS 精排分完成自动裁决，无任何人工开关：余量充沛的远港爆品维持成交排位，逼近红线的远港爆品被同批余量改判降级。码头余量特征经 `POST /api/tanks/stock` 变更后刷新 `stock_digest`，旧榜缓存自动失效并按同一批货批的新余量重算；每批冷链折损预测写入审计单 `cold_chain_losses`（含折损率/折损公斤与三余量），随 `audit` CLI 与 `GET /api/audit/{receipt_id}` 原入口回读同一批结果，并落库 `cold_chain_loss_records` 表供 `GET /api/cold-chain/losses` 复核。
 
 ## 快速运行
 
@@ -24,6 +25,12 @@ PYTHONPATH=src python3 -m seafood_recall_mesh.cli demo
 
 # 2. 运行脏数据与降级场景演示（全禁渔拦截、溶氧告警、未来数据防穿越、重叠通告检测）
 PYTHONPATH=src python3 -m seafood_recall_mesh.cli degraded
+
+# 2b. 运行三余量裁决闭环演示（初始改判 -> 溶氧逼近红线旧榜失效 -> 同批改判 -> 审计单回读 -> 恢复回改）
+PYTHONPATH=src python3 -m seafood_recall_mesh.cli margin-demo
+
+# 2c. 回读最近审计单中的冷链折损记录（也可用 audit --receipt-id <AUD-...> 查看完整审计单）
+PYTHONPATH=src python3 -m seafood_recall_mesh.cli losses --limit 20
 
 # 3. 执行单次买家检索
 PYTHONPATH=src python3 -m seafood_recall_mesh.cli recall --query "东海 大黄花 500-900g 活鲜" --as-of "2026-06-15T08:00:00Z"

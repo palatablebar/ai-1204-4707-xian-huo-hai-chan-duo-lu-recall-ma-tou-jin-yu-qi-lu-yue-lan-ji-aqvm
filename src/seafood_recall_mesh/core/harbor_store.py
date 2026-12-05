@@ -144,6 +144,29 @@ class HarborStore:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS cold_chain_loss_records (
+                    loss_record_id TEXT PRIMARY KEY,
+                    receipt_id TEXT NOT NULL,
+                    query_id TEXT NOT NULL,
+                    as_of_ts TEXT NOT NULL,
+                    lot_id TEXT NOT NULL,
+                    final_rank INTEGER NOT NULL,
+                    record_kind TEXT NOT NULL,
+                    loss_rate REAL NOT NULL,
+                    loss_kg REAL NOT NULL,
+                    planned_kg REAL NOT NULL,
+                    margin_score REAL NOT NULL,
+                    risk_level TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_ccl_receipt
+                    ON cold_chain_loss_records(receipt_id);
+                CREATE INDEX IF NOT EXISTS idx_ccl_lot
+                    ON cold_chain_loss_records(lot_id);
+                CREATE INDEX IF NOT EXISTS idx_ccl_query
+                    ON cold_chain_loss_records(query_id);
+
                 CREATE TABLE IF NOT EXISTS mesh_state_meta (
                     meta_key TEXT PRIMARY KEY,
                     meta_value TEXT NOT NULL,
@@ -525,6 +548,62 @@ class HarborStore:
                 (max(1, int(limit)),),
             ).fetchall()
             return [json.loads(r["receipt_json"]) for r in rows]
+
+    def save_cold_chain_loss_records(self, records: list[dict[str, Any]]) -> int:
+        """持久化冷链折损审计记录（与审计单同批），按 loss_record_id 幂等写入。"""
+        if not records:
+            return 0
+        now_iso = self._now_iso()
+        with self._lock:
+            for rec in records:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO cold_chain_loss_records(
+                        loss_record_id, receipt_id, query_id, as_of_ts, lot_id,
+                        final_rank, record_kind, loss_rate, loss_kg, planned_kg,
+                        margin_score, risk_level, record_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(rec["loss_record_id"]),
+                        str(rec["receipt_id"]),
+                        str(rec["query_id"]),
+                        str(rec.get("as_of_ts", "")),
+                        str(rec["lot_id"]),
+                        int(rec.get("final_rank", 0)),
+                        str(rec.get("record_kind", "PROJECTED_TRANSIT_LOSS")),
+                        float(rec.get("projected_loss_rate", rec.get("loss_rate", 0.0))),
+                        float(rec.get("estimated_loss_kg", rec.get("loss_kg", 0.0))),
+                        float(rec.get("planned_kg", rec.get("dispatched_kg", 0.0))),
+                        float(rec.get("margin_score", 0.0)),
+                        str(rec.get("risk_level", "")),
+                        _canonical_json(rec),
+                        now_iso,
+                    ),
+                )
+            self._conn.commit()
+        return len(records)
+
+    def list_cold_chain_loss_records(
+        self,
+        receipt_id: str | None = None,
+        lot_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """按审计单号/货批号回读冷链折损记录（默认按写入时间倒序）。"""
+        sql = "SELECT record_json FROM cold_chain_loss_records WHERE 1=1"
+        params: list[Any] = []
+        if receipt_id:
+            sql += " AND receipt_id = ?"
+            params.append(str(receipt_id))
+        if lot_id:
+            sql += " AND lot_id = ?"
+            params.append(str(lot_id))
+        sql += " ORDER BY created_at DESC, loss_record_id ASC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [json.loads(r["record_json"]) for r in rows]
 
     def bootstrap_from_files(
         self, catalog_path: str | Path, orders_path: str | Path

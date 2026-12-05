@@ -49,6 +49,55 @@ class DropAttribution:
 
 
 @dataclass(frozen=True)
+class ColdChainLossRecord:
+    """单次冷链折损审计记录：与裁决榜单同批货批一一对应，随审计单持久化并可回读。"""
+
+    loss_record_id: str
+    receipt_id: str
+    query_id: str
+    lot_id: str
+    final_rank: int
+    record_kind: str
+    planned_kg: float
+    available_kg: float
+    pit_transit_loss_rate: float
+    margin_risk_multiplier: float
+    projected_loss_rate: float
+    estimated_loss_kg: float
+    margin_score: float
+    risk_level: str
+    tolerance_margin_hours: float
+    oxygen_margin_mg_l: float
+    radius_margin_km: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "loss_record_id": self.loss_record_id,
+            "record_id": self.loss_record_id,
+            "receipt_id": self.receipt_id,
+            "query_id": self.query_id,
+            "lot_id": self.lot_id,
+            "final_rank": self.final_rank,
+            "record_kind": self.record_kind,
+            "planned_kg": round(self.planned_kg, 3),
+            "dispatched_kg": round(self.planned_kg, 3),
+            "available_kg": round(self.available_kg, 3),
+            "pit_transit_loss_rate": round(self.pit_transit_loss_rate, 6),
+            "historical_loss_rate": round(self.pit_transit_loss_rate, 6),
+            "margin_risk_multiplier": round(self.margin_risk_multiplier, 6),
+            "projected_loss_rate": round(self.projected_loss_rate, 6),
+            "loss_rate": round(self.projected_loss_rate, 6),
+            "estimated_loss_kg": round(self.estimated_loss_kg, 3),
+            "loss_kg": round(self.estimated_loss_kg, 3),
+            "margin_score": round(self.margin_score, 6),
+            "risk_level": self.risk_level,
+            "tolerance_margin_hours": round(self.tolerance_margin_hours, 4),
+            "oxygen_margin_mg_l": round(self.oxygen_margin_mg_l, 4),
+            "radius_margin_km": round(self.radius_margin_km, 4),
+        }
+
+
+@dataclass(frozen=True)
 class HarborAuditReceipt:
     """带 SHA-256 完整性校验码的码头履约过滤审计单。"""
 
@@ -67,6 +116,8 @@ class HarborAuditReceipt:
     released_lot_ids: tuple[str, ...]
     checksum_sha256: str
     warnings: tuple[str, ...] = field(default_factory=tuple)
+    cold_chain_losses: tuple[ColdChainLossRecord, ...] = field(default_factory=tuple)
+    margin_adjudication: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -84,6 +135,8 @@ class HarborAuditReceipt:
             "overlap_conflict_count": self.overlap_conflict_count,
             "released_lot_ids": list(self.released_lot_ids),
             "warnings": list(self.warnings),
+            "cold_chain_losses": [loss.to_dict() for loss in self.cold_chain_losses],
+            "margin_adjudication": dict(self.margin_adjudication),
             "checksum_sha256": self.checksum_sha256,
         }
 

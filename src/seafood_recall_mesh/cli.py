@@ -137,6 +137,127 @@ def run_degraded(service: HarborEvidenceService, sample_dir: Path) -> dict[str, 
     }
 
 
+def run_margin_demo(service: HarborEvidenceService) -> dict[str, Any]:
+    """执行 M8 余量裁决标准场景：初始改判 -> 码头溶氧余量压到红线 -> 旧榜失效重判 -> 恢复回改。
+
+    全程不使用任何人工开关；每一步的冷链折损都写入审计单，并通过与 `audit` 子命令
+    相同的 ``get_receipt`` 入口回读同一批货批结果与 SHA-256 校验状态。
+    """
+    base_req = {
+        "raw_query": "东海 大黄花 500-900g 活鲜",
+        "as_of": "2026-06-15T08:00:00Z",
+        "buyer_lat": 30.2741,
+        "buyer_lon": 120.1551,
+        "max_delivery_km": 750.0,
+        "min_order_kg": 10.0,
+    }
+
+    def board_snapshot(env: Any) -> dict[str, Any]:
+        rr = env.rerank_result
+        receipt_dict = env.audit_receipt.to_dict()
+        return {
+            "status_code": rr["status_code"],
+            "cache_status": rr["cache_status"],
+            "receipt_id": env.audit_receipt.receipt_id,
+            "receipt_verified": service.verify_receipt(env.audit_receipt),
+            "legacy_merit_order": rr.get("margin_adjudication", {}).get(
+                "legacy_merit_order_lot_ids", []
+            ),
+            "margin_adjudicated_order": [c["lot_id"] for c in rr["ranked"]],
+            "margin_order_changed": rr.get("margin_adjudication", {}).get(
+                "order_changed", False
+            ),
+            "ranked": [
+                {
+                    "final_rank": c["final_rank"],
+                    "lot_id": c["lot_id"],
+                    "merit_score": c["merit_score"],
+                    "adjudication_score": c["final_score"],
+                    "margin_score": c["margin_score"],
+                    "safety_factor": c["margin_safety_factor"],
+                    "risk_level": c["margin_risk_level"],
+                    "tolerance_margin_hours": c["tolerance_margin_hours"],
+                    "oxygen_margin_mg_l": c["oxygen_margin_mg_l"],
+                    "radius_margin_km": c["radius_margin_km"],
+                }
+                for c in rr["ranked"]
+            ],
+            "cold_chain_losses": receipt_dict.get("cold_chain_losses", []),
+        }
+
+    first = service.execute_query(base_req, use_cache=True)
+    step_initial = board_snapshot(first)
+
+    shock = service.fulfill_service.update_tank_stock(
+        {
+            "tank_id": "TANK-ND-M5",
+            "lot_id": "LOT-ND-012",
+            "available_kg": 380.0,
+            "oxygen_mg_l": 5.9,
+            "tank_status": "active",
+            "updated_at": "2026-06-15T07:55:00Z",
+            "note": "码头余量特征变更：霞浦高氧池溶氧逼近 5.8mg/L 下限",
+        }
+    )
+    shocked = service.execute_query(base_req, use_cache=True)
+    step_shock = board_snapshot(shocked)
+    shocked_receipt_id = shocked.audit_receipt.receipt_id
+
+    # 从既有审计入口回读冲击后的同一批结果（等价 `audit --receipt-id` 与 GET /api/audit/{id}）
+    readback = service.get_receipt(shocked_receipt_id)
+    readback_verified = bool(readback is not None and service.verify_receipt(readback))
+    readback_lot_ids = list((readback or {}).get("released_lot_ids", []))
+    readback_loss_lots = [
+        item["lot_id"] for item in (readback or {}).get("cold_chain_losses", [])
+    ]
+
+    restore = service.fulfill_service.update_tank_stock(
+        {
+            "tank_id": "TANK-ND-M5",
+            "lot_id": "LOT-ND-012",
+            "available_kg": 380.0,
+            "oxygen_mg_l": 8.0,
+            "tank_status": "active",
+            "updated_at": "2026-06-15T08:30:00Z",
+            "note": "增氧恢复，溶氧余量回到充沛区间",
+        }
+    )
+    restored = service.execute_query(base_req, use_cache=True)
+    step_restore = board_snapshot(restored)
+
+    return {
+        "mode": "margin-demo",
+        "rule": "按耐受时长余量/溶氧余量/配送半径余量自动裁决，无人工开关",
+        "step_1_initial_adjudication": step_initial,
+        "step_2_margin_feature_change": {
+            "stock_digest_after_shock": shock["state_digests"]["stock_digest"],
+            "tank_id": shock["tank_id"],
+            "lot_id": shock["lot_id"],
+            "oxygen_mg_l": 5.9,
+            "lot_min_oxygen_mg_l": 5.8,
+        },
+        "step_3_shock_rerank": step_shock,
+        "step_4_audit_readback_via_existing_entry": {
+            "receipt_id": shocked_receipt_id,
+            "found": readback is not None,
+            "verified": readback_verified,
+            "released_lot_ids": readback_lot_ids,
+            "cold_chain_loss_lot_ids": readback_loss_lots,
+            "same_batch_as_board": readback_lot_ids
+            == step_shock["margin_adjudicated_order"],
+            "loss_record_count": len(readback_loss_lots),
+        },
+        "step_5_restore_rerank": {
+            "stock_digest_after_restore": restore["state_digests"]["stock_digest"],
+            "cache_status": step_restore["cache_status"],
+            "margin_adjudicated_order": step_restore["margin_adjudicated_order"],
+            "receipt_id": step_restore["receipt_id"],
+            "receipt_verified": step_restore["receipt_verified"],
+        },
+        "digests": service.store.get_state_digests(),
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="seafood-recall-mesh",
@@ -185,16 +306,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_stock.add_argument("--status", default="active", choices=["active", "degraded", "expired", "offline"])
     p_stock.add_argument("--note", default="", help="变更备注")
 
-    p_audit = sub.add_parser("audit", help="查询并校验已持久化的履约审计单")
+    p_audit = sub.add_parser("audit", help="查询并校验已持久化的履约审计单（含冷链折损记录）")
     p_audit.add_argument("--receipt-id", default=None, help="指定审计单编号")
     p_audit.add_argument("--limit", type=int, default=10, help="最近审计单条数")
+
+    sub.add_parser(
+        "margin-demo",
+        help="运行三余量裁决、码头余量变更失效改判与审计单同批回读演示",
+    )
+
+    p_losses = sub.add_parser("losses", help="按审计单号/货批号回读冷链折损记录")
+    p_losses.add_argument("--receipt-id", default=None, help="指定审计单编号")
+    p_losses.add_argument("--lot-id", default=None, help="指定货批编号")
+    p_losses.add_argument("--limit", type=int, default=100, help="返回记录条数")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    ephemeral = args.command in {"demo", "degraded"} and args.db is None
+    ephemeral = args.command in {"demo", "degraded", "margin-demo"} and args.db is None
     db_path = _resolve_db_path(args.db, ephemeral=ephemeral)
     sample_dir = _resolve_sample_dir(args.sample_dir)
     policy_path = _resolve_policy_path(args.policy)
@@ -209,6 +340,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             output = run_demo(service, sample_dir)
         elif args.command == "degraded":
             output = run_degraded(service, sample_dir)
+        elif args.command == "margin-demo":
+            output = run_margin_demo(service)
         elif args.command == "recall":
             env = service.execute_query(
                 {
@@ -282,11 +415,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "query_id": r["query_id"],
                             "status_code": r["status_code"],
                             "cache_status": r["cache_status"],
+                            "released_lot_ids": list(r.get("released_lot_ids", [])),
+                            "cold_chain_loss_count": len(r.get("cold_chain_losses", [])),
                             "verified": service.verify_receipt(r),
                         }
                         for r in recs
                     ],
                 }
+        elif args.command == "losses":
+            records = service.list_cold_chain_loss_records(
+                receipt_id=args.receipt_id,
+                lot_id=args.lot_id,
+                limit=args.limit,
+            )
+            output = {
+                "count": len(records),
+                "receipt_id": args.receipt_id,
+                "lot_id": args.lot_id,
+                "loss_records": records,
+            }
         else:
             parser.error(f"unknown command: {args.command}")
             return 2
